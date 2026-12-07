@@ -1,0 +1,418 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 Adam Polkosnik */
+/*
+ * macmini.audio hardware layer: KeyLargo/Intrepid feature control, the I2S
+ * cell's clock/format registers and an output DBDMA ring.
+ * Register values follow Linux's snd-aoa i2sbus (i2sbus-pcm.c,
+ * i2sbus-control.c, interface.h) and the toonie codec's clock factors.
+ */
+#include <exec/exec.h>
+#include <exec/memory.h>
+#include <proto/exec.h>
+#include <interfaces/exec.h>
+
+#include "hw.h"
+
+/* --- MacIO feature control registers (little endian) --- */
+#define KEYLARGO_FCR1           0x3c
+#define KEYLARGO_FCR3           0x44
+#define KL1_I2S0_CELL_ENABLE    0x00000400
+#define KL1_I2S0_CLK_ENABLE_BIT 0x00001000
+#define KL1_I2S0_ENABLE         0x00002000
+#define KL3_CLK_49_ENABLE       0x00000200
+#define KL3_CLK_45_ENABLE       0x00000400
+#define KL3_I2S0_CLK18_ENABLE   0x00004000
+
+/* --- I2S cell registers --- */
+#define I2S_INTR_CTL            0x00
+#define I2S_SERIAL_FORMAT       0x10
+#define I2S_FRAME_COUNT         0x40
+#define I2S_DATA_WORD_SIZES     0x60
+#define I2S_PENDING_CLOCKS_STOPPED (1u << 24)
+
+#define I2S_SF_CLOCK_SOURCE_18MHz (0u << 30)
+#define I2S_SF_CLOCK_SOURCE_45MHz (1u << 30)
+#define I2S_SF_CLOCK_SOURCE_49MHz (2u << 30)
+#define I2S_SF_MCLKDIV_SHIFT    24
+#define I2S_SF_SCLKDIV_SHIFT    20
+#define I2S_SF_SCLK_MASTER      (1u << 19)
+#define I2S_SF_SERIAL_FORMAT_I2S_64X (1u << 16)
+
+#define I2S_DWS_NUM_CHANNELS_IN_SHIFT  24
+#define I2S_DWS_DATA_IN_16BIT          (0u << 16)
+#define I2S_DWS_NUM_CHANNELS_OUT_SHIFT 8
+#define I2S_DWS_DATA_OUT_16BIT         (0u << 0)
+
+/* --- DBDMA channel registers and commands --- */
+#define DBDMA_CONTROL           0x00
+#define DBDMA_STATUS            0x04
+#define DBDMA_CMDPTR_HI         0x08
+#define DBDMA_CMDPTR            0x0c
+#define DBDMA_INTR_SEL          0x10
+#define DBDMA_BR_SEL            0x14
+#define DBDMA_WAIT_SEL          0x18
+#define RUN                     0x8000
+#define PAUSE                   0x4000
+#define FLUSH                   0x2000
+#define WAKE                    0x1000
+#define DEAD                    0x0800
+#define ACTIVE                  0x0400
+
+#define OUTPUT_MORE             0x0000
+#define DBDMA_NOP               0x6000
+#define INTR_ALWAYS             0x0030
+#define BR_ALWAYS               0x000c
+
+/* toonie: master clock = 256 fs, bit clock = 64 fs */
+#define SYSCLOCK_FACTOR         256
+#define BUS_FACTOR              64
+
+static const uint32 rates[] = { 32000, 44100, 48000 };
+
+/* audio GPIOs (OF gpio@50 children, AAPL,address; all active-low):
+   gpio6 "amp-mute" (internal speaker), gpio5 "headphone-mute",
+   extint-gpio15 "headphone-detect" (input level in bit 1) */
+#define GPIO_AMP_MUTE           (MACIO_BASE + 0x70)
+#define GPIO_HP_MUTE            (MACIO_BASE + 0x6f)
+#define GPIO_HP_DETECT          (MACIO_BASE + 0x67)
+#define GPIO_OUT_ENABLE         0x04
+#define GPIO_OUT_DATA           0x01
+#define GPIO_IN_DATA            0x02
+
+static int last_hp = -1;
+
+static inline uint32 rd32le(uint32 a)
+{
+    uint32 v;
+    __asm__ volatile ("lwbrx %0,0,%1; eieio" : "=r" (v) : "r" (a) : "memory");
+    return v;
+}
+
+static inline void wr32le(uint32 a, uint32 v)
+{
+    __asm__ volatile ("stwbrx %0,0,%1; eieio" : : "r" (v), "r" (a) : "memory");
+}
+
+static inline void st16le(volatile uint16 *p, uint16 v)
+{
+    __asm__ volatile ("sthbrx %0,0,%1" : : "r" (v), "r" (p) : "memory");
+}
+
+static inline void st32le(volatile uint32 *p, uint32 v)
+{
+    __asm__ volatile ("stwbrx %0,0,%1" : : "r" (v), "r" (p) : "memory");
+}
+
+static inline uint16 ld16le(volatile uint16 *p)
+{
+    uint16 v;
+    __asm__ volatile ("lhbrx %0,0,%1" : "=r" (v) : "r" (p) : "memory");
+    return v;
+}
+
+static void udelay(uint32 us)
+{
+    /* timebase: 1/4 of the bus clock; the Mac mini G4's bus is 133 or
+       167 MHz, so >= 33 ticks per microsecond: wait at least us */
+    uint32 start, now;
+    __asm__ volatile ("mftb %0" : "=r" (start));
+    do
+        __asm__ volatile ("mftb %0" : "=r" (now));
+    while (now - start < us * 42);
+}
+
+int hw_rates(void)
+{
+    return sizeof rates / sizeof rates[0];
+}
+
+uint32 hw_rate(int i)
+{
+    if (i < 0)
+        i = 0;
+    if (i >= hw_rates())
+        i = hw_rates() - 1;
+    return rates[i];
+}
+
+int hw_rate_index(uint32 freq)
+{
+    int i, best = 0;
+    uint32 d, bd = 0xffffffffu;
+
+    for (i = 0; i < hw_rates(); i++) {
+        d = rates[i] > freq ? rates[i] - freq : freq - rates[i];
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+void hw_dump(const char *why)
+{
+    IExec->DebugPrintF("[macmini.audio] %s: FCR1 %08lx FCR3 %08lx SF %08lx DWS %08lx INT %08lx FC %08lx DMA st %08lx cmd %08lx\n",
+        why, rd32le(MACIO_BASE + KEYLARGO_FCR1), rd32le(MACIO_BASE + KEYLARGO_FCR3),
+        rd32le(I2S0_BASE + I2S_SERIAL_FORMAT), rd32le(I2S0_BASE + I2S_DATA_WORD_SIZES),
+        rd32le(I2S0_BASE + I2S_INTR_CTL), rd32le(I2S0_BASE + I2S_FRAME_COUNT),
+        rd32le(I2S0_TXDMA + DBDMA_STATUS), rd32le(I2S0_TXDMA + DBDMA_CMDPTR));
+}
+
+static void fcr_set(uint32 reg, uint32 bits)
+{
+    wr32le(MACIO_BASE + reg, rd32le(MACIO_BASE + reg) | bits);
+}
+
+static void fcr_clear(uint32 reg, uint32 bits)
+{
+    wr32le(MACIO_BASE + reg, rd32le(MACIO_BASE + reg) & ~bits);
+}
+
+static inline uint8 rd8(uint32 a)
+{
+    uint8 v;
+    __asm__ volatile ("lbz %0,0(%1); eieio" : "=r" (v) : "b" (a) : "memory");
+    return v;
+}
+
+static inline void wr8(uint32 a, uint8 v)
+{
+    __asm__ volatile ("stb %0,0(%1); eieio" : : "r" (v), "b" (a) : "memory");
+}
+
+/* mute (active state 0: data 0 = muted) */
+static void gpio_mute(uint32 a, int mute)
+{
+    wr8(a, (rd8(a) & ~GPIO_OUT_DATA) | GPIO_OUT_ENABLE | (mute ? 0 : GPIO_OUT_DATA));
+}
+
+int hw_headphones(void)
+{
+    return (rd8(GPIO_HP_DETECT) & GPIO_IN_DATA) == 0;
+}
+
+/* headphones in: speaker off; out: speaker on. The jack stays live. */
+void hw_outputs_update(void)
+{
+    int hp = hw_headphones();
+
+    if (hp == last_hp)
+        return;
+    last_hp = hp;
+    gpio_mute(GPIO_AMP_MUTE, hp);
+    gpio_mute(GPIO_HP_MUTE, 0);
+    IExec->DebugPrintF("[macmini.audio] %s: amp %02lx hp %02lx detect %02lx\n",
+                       hp ? "headphones" : "speaker", (uint32)rd8(GPIO_AMP_MUTE),
+                       (uint32)rd8(GPIO_HP_MUTE), (uint32)rd8(GPIO_HP_DETECT));
+}
+
+void hw_outputs_mute(void)
+{
+    gpio_mute(GPIO_AMP_MUTE, 1);
+    gpio_mute(GPIO_HP_MUTE, 1);
+    last_hp = -1;
+}
+
+void hw_init(void)
+{
+    hw_dump("before init");
+    IExec->DebugPrintF("[macmini.audio] GPIO amp %02lx hp %02lx detect %02lx\n",
+                       (uint32)rd8(GPIO_AMP_MUTE), (uint32)rd8(GPIO_HP_MUTE), (uint32)rd8(GPIO_HP_DETECT));
+    IExec->Disable();
+    fcr_set(KEYLARGO_FCR3, KL3_CLK_45_ENABLE | KL3_CLK_49_ENABLE | KL3_I2S0_CLK18_ENABLE);
+    fcr_set(KEYLARGO_FCR1, KL1_I2S0_ENABLE | KL1_I2S0_CELL_ENABLE);
+    IExec->Enable();
+    hw_dump("after init");
+}
+
+/* mclk / sclk divider encodings (i2sbus-pcm.c) */
+static int sf_mclkdiv(uint32 div, uint32 *out)
+{
+    uint32 d;
+
+    switch (div) {
+    case 1:  *out |= 0x14u << I2S_SF_MCLKDIV_SHIFT; return 0;
+    case 3:  *out |= 0x13u << I2S_SF_MCLKDIV_SHIFT; return 0;
+    case 5:  *out |= 0x12u << I2S_SF_MCLKDIV_SHIFT; return 0;
+    case 14: *out |= 0x0eu << I2S_SF_MCLKDIV_SHIFT; return 0;
+    }
+    if (div & 1)
+        return -1;
+    d = div / 2 - 1;
+    if (d == 0x14 || d == 0x13 || d == 0x12 || d == 0x0e)
+        return -1;
+    *out |= (d & 0x1f) << I2S_SF_MCLKDIV_SHIFT;
+    return 0;
+}
+
+static int sf_sclkdiv(uint32 div, uint32 *out)
+{
+    uint32 d;
+
+    switch (div) {
+    case 1: *out |= 0x8u << I2S_SF_SCLKDIV_SHIFT; return 0;
+    case 3: *out |= 0x9u << I2S_SF_SCLKDIV_SHIFT; return 0;
+    }
+    if (div & 1)
+        return -1;
+    d = div / 2 - 1;
+    if (d == 8 || d == 9)
+        return -1;
+    *out |= (d & 0xf) << I2S_SF_SCLKDIV_SHIFT;
+    return 0;
+}
+
+int hw_set_format(uint32 rate)
+{
+    static const struct { uint32 hz, sel; } clocks[3] = {
+        { 18432000, I2S_SF_CLOCK_SOURCE_18MHz },
+        { 45158400, I2S_SF_CLOCK_SOURCE_45MHz },
+        { 49152000, I2S_SF_CLOCK_SOURCE_49MHz },
+    };
+    uint32 mclk = rate * SYSCLOCK_FACTOR, sf = 0, dws, i;
+    int n;
+
+    for (i = 0; i < 3; i++)
+        if (clocks[i].hz % mclk == 0)
+            break;
+    if (i == 3)
+        return -1;
+    sf = clocks[i].sel;
+    if (sf_mclkdiv(clocks[i].hz / mclk, &sf) || sf_sclkdiv(SYSCLOCK_FACTOR / BUS_FACTOR, &sf))
+        return -1;
+    sf |= I2S_SF_SCLK_MASTER | I2S_SF_SERIAL_FORMAT_I2S_64X;
+    dws = (2u << I2S_DWS_NUM_CHANNELS_IN_SHIFT) | I2S_DWS_DATA_IN_16BIT |
+          (2u << I2S_DWS_NUM_CHANNELS_OUT_SHIFT) | I2S_DWS_DATA_OUT_16BIT;
+
+    if (rd32le(I2S0_BASE + I2S_SERIAL_FORMAT) == sf &&
+        rd32le(I2S0_BASE + I2S_DATA_WORD_SIZES) == dws &&
+        (rd32le(MACIO_BASE + KEYLARGO_FCR1) & KL1_I2S0_CLK_ENABLE_BIT)) {
+        IExec->DebugPrintF("[macmini.audio] format %ld Hz already set (SF %08lx)\n", rate, sf);
+        return 0;
+    }
+
+    /* the format can only change with the clocks stopped */
+    fcr_clear(KEYLARGO_FCR1, KL1_I2S0_CLK_ENABLE_BIT);
+    for (n = 0; n < 100; n++) {
+        if (rd32le(I2S0_BASE + I2S_INTR_CTL) & I2S_PENDING_CLOCKS_STOPPED)
+            break;
+        udelay(5000);
+    }
+    wr32le(I2S0_BASE + I2S_INTR_CTL, I2S_PENDING_CLOCKS_STOPPED);
+    wr32le(I2S0_BASE + I2S_SERIAL_FORMAT, sf);
+    wr32le(I2S0_BASE + I2S_DATA_WORD_SIZES, dws);
+    fcr_set(KEYLARGO_FCR1, KL1_I2S0_ENABLE);
+    fcr_set(KEYLARGO_FCR1, KL1_I2S0_CELL_ENABLE);
+    fcr_set(KEYLARGO_FCR1, KL1_I2S0_CLK_ENABLE_BIT);
+    udelay(1000);
+    IExec->DebugPrintF("[macmini.audio] format %ld Hz: SF %08lx DWS %08lx (clock stop wait %ld)\n",
+                       rate, sf, dws, n);
+    hw_dump("format set");
+    return 0;
+}
+
+static uint32 phys_of(void *va)
+{
+    struct MMUIFace *IMMU;
+    APTR stack;
+    uint32 pa;
+
+    IMMU = (struct MMUIFace *)IExec->GetInterface((struct Library *)(*(struct ExecBase **)4), "mmu", 1, NULL);
+    if (!IMMU)
+        return (uint32)va;
+    stack = IExec->SuperState();
+    pa = (uint32)IMMU->GetPhysicalAddress(va);
+    if (stack)
+        IExec->UserState(stack);
+    IExec->DropInterface((struct Interface *)IMMU);
+    return pa;
+}
+
+/* one contiguous, locked block: the command list (64-byte aligned), then
+   the period buffers */
+int hw_ring_alloc(struct mma_ring *r)
+{
+    uint32 cmdbytes = 128, size = cmdbytes + MMA_NPER * MMA_PER_BYTES, i;
+    struct mma_dbdma_cmd *c;
+
+    r->block = IExec->AllocVecTags(size,
+                                   AVT_Type, MEMF_SHARED,
+                                   AVT_Contiguous, TRUE,
+                                   AVT_Lock, TRUE,
+                                   AVT_PhysicalAlignment, 4096,
+                                   AVT_Alignment, 4096,
+                                   AVT_ClearWithValue, 0,
+                                   TAG_DONE);
+    if (!r->block)
+        return -1;
+    r->phys = phys_of(r->block);
+    r->cmd = (struct mma_dbdma_cmd *)r->block;
+    for (i = 0; i < MMA_NPER; i++) {
+        r->buf[i] = r->block + cmdbytes + i * MMA_PER_BYTES;
+        c = &r->cmd[i];
+        st16le(&c->req_count, MMA_PER_BYTES);
+        st16le(&c->command, OUTPUT_MORE | INTR_ALWAYS);
+        st32le(&c->phy_addr, r->phys + cmdbytes + i * MMA_PER_BYTES);
+        st32le(&c->cmd_dep, 0);
+        st16le(&c->res_count, 0);
+        st16le(&c->xfer_status, 0);
+    }
+    c = &r->cmd[MMA_NPER];
+    st16le(&c->req_count, 0);
+    st16le(&c->command, DBDMA_NOP | BR_ALWAYS);
+    st32le(&c->phy_addr, 0);
+    st32le(&c->cmd_dep, r->phys);
+    st16le(&c->res_count, 0);
+    st16le(&c->xfer_status, 0);
+    IExec->CacheClearE(r->block, size, CACRF_ClearD);
+    IExec->DebugPrintF("[macmini.audio] ring %p phys %08lx, %ld x %ld bytes\n",
+                       r->block, r->phys, (uint32)MMA_NPER, (uint32)MMA_PER_BYTES);
+    return 0;
+}
+
+void hw_ring_free(struct mma_ring *r)
+{
+    if (r->block)
+        IExec->FreeVec(r->block);
+    r->block = NULL;
+}
+
+void hw_dma_stop(void)
+{
+    int n;
+
+    wr32le(I2S0_TXDMA + DBDMA_CONTROL, (RUN | PAUSE | FLUSH | WAKE | DEAD) << 16);
+    for (n = 0; n < 1000 && (rd32le(I2S0_TXDMA + DBDMA_STATUS) & ACTIVE); n++)
+        udelay(10);
+}
+
+void hw_dma_start(struct mma_ring *r)
+{
+    int i;
+
+    hw_dma_stop();
+    for (i = 0; i < MMA_NPER; i++)
+        st16le(&r->cmd[i].xfer_status, 0);
+    IExec->CacheClearE(r->block, 128 + MMA_NPER * MMA_PER_BYTES, CACRF_ClearD);
+    wr32le(I2S0_TXDMA + DBDMA_INTR_SEL, 0);         /* interrupt on INTR_ALWAYS only */
+    wr32le(I2S0_TXDMA + DBDMA_BR_SEL, 0);
+    wr32le(I2S0_TXDMA + DBDMA_WAIT_SEL, 0);
+    wr32le(I2S0_TXDMA + DBDMA_CMDPTR_HI, 0);
+    wr32le(I2S0_TXDMA + DBDMA_CMDPTR, r->phys);
+    wr32le(I2S0_TXDMA + DBDMA_CONTROL, (RUN << 16) | RUN);
+}
+
+uint32 hw_dma_status(void)
+{
+    return rd32le(I2S0_TXDMA + DBDMA_STATUS);
+}
+
+/* a period's command has completed: its xfer_status was written; clear it */
+int hw_period_done(struct mma_ring *r, int i)
+{
+    if (ld16le(&r->cmd[i].xfer_status) == 0)
+        return 0;
+    st16le(&r->cmd[i].xfer_status, 0);
+    return 1;
+}
