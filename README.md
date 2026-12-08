@@ -5,6 +5,13 @@ This is an AHI driver for the built-in audio of the Mac Mini G4
 "Toonie" DAC. The DAC drives both the internal speaker and the headphone
 jack.
 
+It also works on the 17" PowerBook G4 (PowerBook5,7), whose I2S output
+feeds an "Onyx" codec (TI PCM3052) instead. The driver looks for the Onyx
+on MacIO's I2C bus (address 0x8c) and, if it answers, resets it and sets
+it up (unmuted, -3.5 dB); the speaker, jack and headphone-detect GPIOs are
+at the same addresses as on the Mac mini. Tested by ear with AHI playback
+from AmigaOS 4.1.
+
 **Status:** experimental, playback only. It has been tested on one real
 Mac Mini G4 running AmigaOS 4.1 with a kernel patched to deliver the Mac
 Mini's interrupts, which is not public (see
@@ -37,9 +44,9 @@ volume. AHI's own (software) volume still works.
 
 ## Requirements
 
-- A Mac Mini G4. The driver addresses the MacIO chip at its fixed physical
-  address `0x80000000` and does not check the machine type, so do not
-  install it on anything else.
+- A Mac Mini G4 or a PowerBook5,7. The driver addresses the MacIO chip at
+  its fixed physical address `0x80000000` and does not check the machine
+  type, so do not install it on anything else.
 - A kernel that delivers OpenPIC interrupts with AmigaOS interrupt number
   16 + *n* for OpenPIC source *n*, as the AmigaOS 4.0 Mac Mini kernel
   numbers them. The output DMA is source 1, so the driver uses interrupt

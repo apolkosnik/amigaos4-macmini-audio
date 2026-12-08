@@ -23,8 +23,8 @@
 #include "hw.h"
 
 #define VERSION   6
-#define REVISION  1
-#define VSTRING   "macmini.audio 6.1 (6.12.2026)\r\n"
+#define REVISION  2
+#define VSTRING   "macmini.audio 6.2 (7.12.2026)\r\n"
 
 struct ExecIFace *IExec;
 struct UtilityIFace *IUtility;

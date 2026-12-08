@@ -214,6 +214,137 @@ void hw_outputs_mute(void)
     last_hp = -1;
 }
 
+/* --- PowerBook5,7 (layout-id 64): Onyx codec (TI PCM3052) ---
+ * The Mac mini's Toonie DAC needs no set-up. The PowerBook's Onyx sits at
+ * I2C address 0x8c (8-bit form) on MacIO's KeyWest I2C controller
+ * (i2c@18000, bus 0, registers 0x10 apart) and comes out of Open
+ * Firmware muted. Its GPIOs are where the Mac mini's are (amp-mute 0x70,
+ * lineout-mute 0x6f = the jack, lineout-detect 0x67), plus hw-reset at
+ * 0x75 (data 0 = in reset). Register values follow Linux's onyx.c. */
+#define KW_BASE         (MACIO_BASE + 0x18000)
+#define KW_STEP         0x10
+#define KW_MODE         0
+#define KW_CONTROL      1
+#define KW_STATUS       2
+#define KW_ISR          3
+#define KW_ADDR         5
+#define KW_SUBADDR      6
+#define KW_DATA         7
+#define KW_MODE_STDSUB  0x08            /* standard + subaddress, 100 kHz, bus 0 */
+#define KW_CTL_XADDR    0x02
+#define KW_CTL_STOP     0x04
+#define KW_STAT_AAK     0x02
+#define KW_IRQ_DATA     0x01
+#define KW_IRQ_ADDR     0x02
+#define KW_IRQ_STOP     0x04
+#define KW_IRQ_MASK     0x0f
+
+#define ONYX_I2C        0x8c
+#define GPIO_HW_RESET   (MACIO_BASE + 0x75)
+
+static int onyx_present;
+
+static inline uint8 kw_rd(int r) { return rd8(KW_BASE + r * KW_STEP); }
+static inline void kw_wr(int r, uint8 v) { wr8(KW_BASE + r * KW_STEP, v); }
+
+/* wait for one of the interrupt bits; 0 on timeout (about 10 ms) */
+static uint8 kw_wait(void)
+{
+    uint8 isr;
+    int i;
+
+    for (i = 0; i < 1000; i++) {
+        isr = kw_rd(KW_ISR) & KW_IRQ_MASK;
+        if (isr)
+            return isr;
+        udelay(10);
+    }
+    return 0;
+}
+
+/* polled single-byte write to register sub; 0 = acked, -1 = no answer,
+ * -2 = timeout */
+static int kw_write(uint8 addr, uint8 sub, uint8 val)
+{
+    uint8 isr;
+    int ret = 0, i;
+
+    kw_wr(KW_MODE, KW_MODE_STDSUB);
+    kw_wr(KW_ADDR, addr & 0xfe);
+    kw_wr(KW_SUBADDR, sub);
+    kw_wr(KW_ISR, KW_IRQ_MASK);
+    kw_wr(KW_CONTROL, KW_CTL_XADDR);
+
+    isr = kw_wait();
+    if (!(isr & KW_IRQ_ADDR))
+        ret = -2;
+    else if (!(kw_rd(KW_STATUS) & KW_STAT_AAK)) {
+        ret = -1;
+        kw_wr(KW_CONTROL, KW_CTL_STOP);
+    } else
+        kw_wr(KW_DATA, val);
+    kw_wr(KW_ISR, KW_IRQ_ADDR);
+
+    if (ret == 0) {
+        isr = kw_wait();
+        if (!(isr & KW_IRQ_DATA))
+            ret = -2;
+        else if (!(kw_rd(KW_STATUS) & KW_STAT_AAK))
+            ret = -1;
+        kw_wr(KW_CONTROL, KW_CTL_STOP);
+        kw_wr(KW_ISR, KW_IRQ_DATA);
+    }
+    if (ret != -2) {
+        for (i = 0; i < 1000 && !(kw_rd(KW_ISR) & KW_IRQ_STOP); i++)
+            udelay(10);
+        kw_wr(KW_ISR, KW_IRQ_STOP);
+    }
+    return ret;
+}
+
+static void onyx_init(void)
+{
+    static const uint8 regs[][2] = {
+        { 65, 0xf8 }, { 66, 0xf8 },     /* DAC attenuation: -3.5 dB (0xff = 0 dB) */
+        { 67, 0xc0 },                   /* control: MRST | SRST, normal operation */
+        { 68, 0x00 },                   /* DAC control: both channels unmuted */
+        { 69, 0x00 },                   /* no de-emphasis */
+        { 70, 0x04 },                   /* DAC filter */
+        { 71, 0x01 },                   /* output phase inverted (as Linux) */
+        { 72, 0x07 },                   /* ADC: line in, -1 dB */
+        { 75, 0x04 },                   /* ADC high-pass filter */
+        { 77, 0x04 }, { 78, 0x02 }, { 79, 0x00 }, { 80, 0x01 }  /* S/PDIF channel status */
+    };
+    uint32 i;
+    int r;
+
+    /* probe: mute the DAC. Only the PowerBook's Onyx answers at 0x8c */
+    r = kw_write(ONYX_I2C, 68, 0x03);
+    if (r != 0) {
+        IExec->DebugPrintF("[macmini.audio] no Onyx codec at I2C %02lx (%ld): Toonie\n",
+                           (uint32)ONYX_I2C, (int32)r);
+        return;
+    }
+    onyx_present = 1;
+    /* hardware reset, as onyx_init_codec: out, in, out of reset, 1 ms each */
+    wr8(GPIO_HW_RESET, (rd8(GPIO_HW_RESET) & ~GPIO_OUT_DATA) | GPIO_OUT_ENABLE | GPIO_OUT_DATA);
+    udelay(1000);
+    wr8(GPIO_HW_RESET, (rd8(GPIO_HW_RESET) & ~GPIO_OUT_DATA) | GPIO_OUT_ENABLE);
+    udelay(1000);
+    wr8(GPIO_HW_RESET, (rd8(GPIO_HW_RESET) & ~GPIO_OUT_DATA) | GPIO_OUT_ENABLE | GPIO_OUT_DATA);
+    udelay(1000);
+    for (i = 0; i < sizeof regs / sizeof regs[0]; i++) {
+        r = kw_write(ONYX_I2C, regs[i][0], regs[i][1]);
+        if (r != 0) {
+            IExec->DebugPrintF("[macmini.audio] Onyx register %ld: write failed (%ld)\n",
+                               (int32)regs[i][0], (int32)r);
+            return;
+        }
+    }
+    IExec->DebugPrintF("[macmini.audio] Onyx codec (PowerBook) set up, reset GPIO %02lx\n",
+                       (uint32)rd8(GPIO_HW_RESET));
+}
+
 void hw_init(void)
 {
     hw_dump("before init");
@@ -223,6 +354,7 @@ void hw_init(void)
     fcr_set(KEYLARGO_FCR3, KL3_CLK_45_ENABLE | KL3_CLK_49_ENABLE | KL3_I2S0_CLK18_ENABLE);
     fcr_set(KEYLARGO_FCR1, KL1_I2S0_ENABLE | KL1_I2S0_CELL_ENABLE);
     IExec->Enable();
+    onyx_init();
     hw_dump("after init");
 }
 
