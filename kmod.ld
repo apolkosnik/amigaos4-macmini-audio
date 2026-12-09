@@ -6,7 +6,6 @@
  * segment, then the data 64 KB above the end of that, in a second R+W
  * segment. Used with -n (no file page alignment) and -q (relocations kept).
  */
-OUTPUT_FORMAT("elf32-amigaos")
 OUTPUT_ARCH(powerpc)
 ENTRY(_start)
 PHDRS

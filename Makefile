@@ -12,8 +12,10 @@ CC      ?= ppc-amigaos-gcc
 CROSS   := $(patsubst %gcc,%,$(CC))
 CFLAGS  := -O2 -Wall -std=gnu99 -fno-builtin -ffreestanding -fno-strict-aliasing \
            -fno-asynchronous-unwind-tables -mcpu=powerpc -Isrc $(EXTRA)
-# Kickstart module layout: code at 0, relocations kept (-q), no paging (-n)
-KMODLD  := -nostartfiles -nostdlib -Wl,-q,-n,-T,kmod.ld
+# Kickstart module layout: code at 0, relocations kept (-q), no paging (-n);
+# plain elf32ppc (link and strip), as the amigaos target of binutils 2.4x puts
+# .rodata in a segment of its own
+KMODLD  := -nostartfiles -nostdlib -Wl,-q,-n,-melf32ppc,-T,kmod.ld
 LIBLD   := -nostartfiles -nostdlib
 LIBS    := -lgcc
 PYTHON  ?= python3
@@ -30,7 +32,7 @@ build/macmini.audio: build/driver.o build/hw.o
 
 build/mmaudiotest.kmod: build/test.o build/hw.o kmod.ld
 	$(CC) $(KMODLD) -o $@.debug build/test.o build/hw.o $(LIBS)
-	$(CROSS)objcopy --strip-debug $@.debug $@
+	$(CROSS)objcopy -I elf32-powerpc -O elf32-powerpc --strip-debug $@.debug $@
 
 build/MACMINI: mkmodes.py
 	@mkdir -p build
