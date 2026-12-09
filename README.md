@@ -12,7 +12,7 @@ it up (unmuted, -3.5 dB); the speaker, jack and headphone-detect GPIOs are
 at the same addresses as on the Mac mini. Tested by ear with AHI playback
 from AmigaOS 4.1.
 
-**Status:** experimental, playback only. It has been tested on one real
+**Status:** experimental. Playback has been tested on one real
 Mac Mini G4 running AmigaOS 4.1 with a kernel patched to deliver the Mac
 Mini's interrupts, which is not public (see
 [Requirements](#requirements)). There, the boot-time tone test completes
@@ -23,15 +23,15 @@ period, and AHI playback at 44.1 kHz runs without underruns.
 
 1. Copy `macmini.audio` to `DEVS:AHI/`.
 2. Copy `MACMINI` to `DEVS:AudioModes/`.
-3. In `Prefs/AHI`, choose the mode `MacMini:16 bit stereo++` for the
+3. In `Prefs/AHI`, choose the mode `Mac G4:16 bit stereo++` for the
    music unit (and for the others if you like), then save.
 
 There are two modes:
 
 | Mode | What it is |
 |---|---|
-| `MacMini:16 bit stereo++` | 16-bit stereo with panning. |
-| `MacMini:16 bit mono` | 16-bit mono, sent to both channels. |
+| `Mac G4:16 bit stereo++` | 16-bit stereo with panning. |
+| `Mac G4:16 bit mono` | 16-bit mono, sent to both channels. |
 
 The DAC runs at 32 000, 44 100 or 48 000 Hz. Any other mixing frequency is
 rounded to the nearest of these.
@@ -127,8 +127,14 @@ The register values and clock divisor encodings follow the Linux
 
 ## Known gaps
 
-- No recording. The Mac Mini G4 has no audio input.
-- No hardware volume or mute control from AHI (the DAC has none).
+- Mac mini: no recording (it has no audio input). PowerBook5,7: since
+  6.4, recording from line in or the microphone, with input gain from -4
+  to +20 dB in 1 dB steps, at the playback rate. Not yet tested on the
+  machine.
+- Mac mini: no hardware volume or mute control from AHI (the Toonie DAC
+  has none). The PowerBook's Onyx codec has it (since 6.3, not yet tested
+  on the machine): AHI Prefs shows an output volume from -63 to 0 dB in
+  0.5 dB steps.
 - The AHI audio ID uses hardware ID `0x00F4`, which is not an officially
   allocated AHI ID.
 - No power management or sleep.

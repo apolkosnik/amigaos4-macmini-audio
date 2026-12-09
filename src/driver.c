@@ -8,6 +8,10 @@
  * (MMA_PER_FRAMES frames) the output DMA interrupt queues a software
  * interrupt that refills that period by calling the player and mixer hooks
  * as often as needed (leftover mixed frames carry over to the next period).
+ *
+ * Recording (PowerBook Onyx only) runs a second ring on i2s-a's input
+ * DBDMA channel; each completed period goes to ahi.device's sampler hook
+ * as it is (big-endian 16-bit stereo, AHIST_S16S).
  */
 #include <exec/exec.h>
 #include <exec/interrupts.h>
@@ -23,8 +27,8 @@
 #include "hw.h"
 
 #define VERSION   6
-#define REVISION  2
-#define VSTRING   "macmini.audio 6.2 (7.12.2026)\r\n"
+#define REVISION  4
+#define VSTRING   "macmini.audio 6.4 (9.12.2026)\r\n"
 
 struct ExecIFace *IExec;
 struct UtilityIFace *IUtility;
@@ -51,9 +55,31 @@ struct mma {
     int playing;
     int hw_installed;
     uint32 periods, underruns;
+    /* recording */
+    struct mma_ring rring;
+    struct Interrupt rhwint;
+    struct Interrupt rsoftint;
+    volatile uint32 rpending;
+    uint32 rnext_done, rnext_fill;
+    int recording;
+    int rhw_installed;
+    uint32 rperiods, roverruns;
 };
 
 static int hw_ready;
+
+/* set up the I2S clocks and probe the codec once, before the first answer
+   that depends on it: AHI prefs asks for the volume range without
+   allocating audio */
+static void hw_ensure(void)
+{
+    IExec->Forbid();
+    if (!hw_ready) {
+        hw_init();
+        hw_ready = 1;
+    }
+    IExec->Permit();
+}
 
 void *memset(void *d, int c, unsigned long n)
 {
@@ -146,6 +172,99 @@ static uint32 hw_handler(struct ExceptionContext *ctx, struct ExecBase *sb, stru
 
 /* ------------------------------------------------------------------ */
 
+/* input DMA interrupt (OpenPIC source 2, edge) */
+static uint32 rec_hw_handler(struct ExceptionContext *ctx, struct ExecBase *sb, struct mma *m)
+{
+    int any = 0;
+
+    while (hw_period_done(&m->rring, m->rnext_done)) {
+        if (m->rpending & (1u << m->rnext_done))
+            m->roverruns++;             /* not handed over before it filled again */
+        m->rpending |= 1u << m->rnext_done;
+        m->rnext_done = (m->rnext_done + 1) % MMA_NPER;
+        m->rperiods++;
+        any = 1;
+    }
+    if (any)
+        IExec->Cause(&m->rsoftint);
+    return any;
+}
+
+/* software interrupt: hand the periods the input DMA has filled to AHI */
+static uint32 rec_soft_handler(struct ExceptionContext *ctx, struct ExecBase *sb, struct mma *m)
+{
+    struct AHIAudioCtrlDrv *ac = m->ac;
+    struct AHIRecordMessage rm;
+    uint32 p;
+
+    while (m->recording && (m->rpending & (1u << m->rnext_fill))) {
+        p = m->rnext_fill;
+        IExec->CacheClearE(m->rring.buf[p], MMA_PER_BYTES, CACRF_InvalidateD);
+        if (ac->ahiac_SamplerFunc) {
+            rm.ahirm_Type = AHIST_S16S;
+            rm.ahirm_Buffer = m->rring.buf[p];
+            rm.ahirm_Length = MMA_PER_FRAMES;
+            IUtility->CallHookPkt(ac->ahiac_SamplerFunc, ac, &rm);
+        }
+        IExec->Disable();
+        m->rpending &= ~(1u << p);
+        IExec->Enable();
+        m->rnext_fill = (p + 1) % MMA_NPER;
+    }
+    return 0;
+}
+
+static void stop_rec(struct mma *m)
+{
+    if (!m)
+        return;
+    if (m->recording) {
+        hw_dma_stop_ring(&m->rring);
+        m->recording = 0;
+        IExec->DebugPrintF("[macmini.audio] record stop: %ld periods, %ld overruns\n",
+                           m->rperiods, m->roverruns);
+    }
+    if (m->rhw_installed) {
+        IExec->RemIntServer(I2S0_RX_INTNUM, &m->rhwint);
+        m->rhw_installed = 0;
+    }
+    hw_ring_free(&m->rring);
+}
+
+static ULONG start_rec(struct mma *m)
+{
+    stop_rec(m);
+    if (!hw_has_record())
+        return AHIE_UNKNOWN;
+    if (hw_ring_alloc_in(&m->rring))
+        return AHIE_NOMEM;
+    if (hw_set_format(m->rate))
+        return AHIE_UNKNOWN;
+
+    m->rpending = 0;
+    m->rnext_done = m->rnext_fill = 0;
+    m->rperiods = m->roverruns = 0;
+
+    m->rsoftint.is_Node.ln_Type = NT_INTERRUPT;
+    m->rsoftint.is_Node.ln_Pri = 32;
+    m->rsoftint.is_Node.ln_Name = (STRPTR)"macmini.audio sampler";
+    m->rsoftint.is_Data = m;
+    m->rsoftint.is_Code = (APTR)rec_soft_handler;
+
+    m->rhwint.is_Node.ln_Type = NT_EXTINTERRUPT;
+    m->rhwint.is_Node.ln_Pri = 0;
+    m->rhwint.is_Node.ln_Name = (STRPTR)"macmini.audio input DMA";
+    m->rhwint.is_Data = m;
+    m->rhwint.is_Code = (APTR)rec_hw_handler;
+    IExec->AddIntServer(I2S0_RX_INTNUM, &m->rhwint);
+    m->rhw_installed = 1;
+
+    m->recording = 1;
+    hw_dma_start(&m->rring);
+    IExec->DebugPrintF("[macmini.audio] record start: %ld Hz, input %ld\n", m->rate, (int32)hw_input());
+    return AHIE_OK;
+}
+
 static void stop_play(struct mma *m)
 {
     if (!m)
@@ -171,10 +290,7 @@ static ULONG _AllocAudio(struct AHIsubIFace *Self, struct TagItem *tags, struct 
     struct mma *m;
     int idx;
 
-    if (!hw_ready) {
-        hw_init();
-        hw_ready = 1;
-    }
+    hw_ensure();
     m = IExec->AllocVecTags(sizeof *m, AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
     ac->ahiac_DriverData = m;
     if (!m)
@@ -185,7 +301,8 @@ static ULONG _AllocAudio(struct AHIsubIFace *Self, struct TagItem *tags, struct 
     m->rate = ac->ahiac_MixFreq;
     IExec->DebugPrintF("[macmini.audio] AllocAudio: %ld Hz, %ld channels, flags %08lx\n",
                        ac->ahiac_MixFreq, (uint32)ac->ahiac_Channels, ac->ahiac_Flags);
-    return AHISF_MIXING | AHISF_TIMING | AHISF_KNOWSTEREO;
+    return AHISF_MIXING | AHISF_TIMING | AHISF_KNOWSTEREO |
+           (hw_has_record() ? AHISF_CANRECORD : 0);
 }
 
 static void _FreeAudio(struct AHIsubIFace *Self, struct AHIAudioCtrlDrv *ac)
@@ -194,6 +311,7 @@ static void _FreeAudio(struct AHIsubIFace *Self, struct AHIAudioCtrlDrv *ac)
 
     if (m) {
         stop_play(m);
+        stop_rec(m);
         IExec->FreeVec(m);
         ac->ahiac_DriverData = NULL;
     }
@@ -209,14 +327,30 @@ static void _Enable(struct AHIsubIFace *Self, struct AHIAudioCtrlDrv *ac)
     IExec->Enable();
 }
 
+static ULONG start_play(struct mma *m);
+
 static ULONG _Start(struct AHIsubIFace *Self, ULONG flags, struct AHIAudioCtrlDrv *ac)
 {
     struct mma *m = ac->ahiac_DriverData;
 
     if (!m)
         return AHIE_NOMEM;
-    if (!(flags & AHISF_PLAY))
+    if (!(flags & (AHISF_PLAY | AHISF_RECORD)))
         return AHIE_UNKNOWN;
+    if (flags & AHISF_PLAY) {
+        ULONG rc = start_play(m);
+        if (rc != AHIE_OK)
+            return rc;
+    }
+    if (flags & AHISF_RECORD)
+        return start_rec(m);
+    return AHIE_OK;
+}
+
+static ULONG start_play(struct mma *m)
+{
+    struct AHIAudioCtrlDrv *ac = m->ac;
+
     stop_play(m);
 
     m->mixbuf_size = ac->ahiac_BuffSize;
@@ -266,6 +400,8 @@ static ULONG _Stop(struct AHIsubIFace *Self, ULONG flags, struct AHIAudioCtrlDrv
 
     if (m && (flags & AHISF_PLAY))
         stop_play(m);
+    if (m && (flags & AHISF_RECORD))
+        stop_rec(m);
     return 0;
 }
 
@@ -309,19 +445,24 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
     case AHIDB_Author:          return (LONG)"Mac mini G4 port";
     case AHIDB_Copyright:       return (LONG)"Freely distributable";
     case AHIDB_Version:         return (LONG)VSTRING;
-    case AHIDB_Annotation:      return (LONG)"Mac mini G4 built-in audio (I2S, Toonie DAC).\nPlayback only, 16 bit stereo.";
-    case AHIDB_Record:          return FALSE;
-    case AHIDB_FullDuplex:      return FALSE;
+    case AHIDB_Annotation:
+        hw_ensure();
+        return (LONG)(hw_has_volume()
+            ? "PowerBook G4 built-in audio (I2S, Onyx codec).\nPlayback and recording (line in, microphone), 16 bit stereo."
+            : "Mac mini G4 built-in audio (I2S, Toonie DAC).\nPlayback only, 16 bit stereo.");
+    case AHIDB_Record:
+    case AHIDB_FullDuplex:      hw_ensure(); return hw_has_record();
     case AHIDB_Realtime:        return TRUE;
     case AHIDB_MaxPlaySamples:  return def + MMA_PER_FRAMES;
-    case AHIDB_MaxRecordSamples: return 0;
+    case AHIDB_MaxRecordSamples: hw_ensure(); return hw_has_record() ? MMA_PER_FRAMES : 0;
     case AHIDB_MinMonitorVolume:
     case AHIDB_MaxMonitorVolume: return 0;
-    case AHIDB_MinInputGain:
-    case AHIDB_MaxInputGain:    return 0x10000;
-    case AHIDB_MinOutputVolume:
+    case AHIDB_MinInputGain:    hw_ensure(); return hw_has_record() ? MMA_GAIN_MIN : 0x10000;
+    case AHIDB_MaxInputGain:    hw_ensure(); return hw_has_record() ? MMA_GAIN_MAX : 0x10000;
+    case AHIDB_MinOutputVolume: hw_ensure(); return hw_volume_min();
     case AHIDB_MaxOutputVolume: return 0x10000;
-    case AHIDB_Inputs:          return 0;
+    case AHIDB_Inputs:          hw_ensure(); return hw_has_record() ? MMA_INPUTS : 0;
+    case AHIDB_Input:           return (LONG)(arg == 1 ? "Microphone" : "Line in");
     case AHIDB_Outputs:         return 1;
     case AHIDB_Output:          return (LONG)"Line/Headphone";
     }
@@ -331,10 +472,25 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
 static LONG _HardwareControl(struct AHIsubIFace *Self, ULONG attr, LONG arg, struct AHIAudioCtrlDrv *ac)
 {
     switch (attr) {
+    case AHIC_OutputVolume:
+        hw_ensure();
+        return hw_set_volume(arg) ? TRUE : FALSE;
     case AHIC_OutputVolume_Query:
-        return 0x10000;
+        hw_ensure();
+        return hw_volume();
     case AHIC_Output_Query:
         return 0;
+    case AHIC_Input:
+        hw_ensure();
+        return hw_set_input(arg) ? TRUE : FALSE;
+    case AHIC_Input_Query:
+        return hw_input();
+    case AHIC_InputGain:
+        hw_ensure();
+        return hw_set_gain(arg) ? TRUE : FALSE;
+    case AHIC_InputGain_Query:
+        hw_ensure();
+        return hw_has_record() ? hw_gain() : 0x10000;
     }
     return FALSE;
 }

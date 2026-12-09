@@ -18,6 +18,8 @@
 #define I2S0_BASE       (MACIO_BASE + 0x10000)
 #define I2S0_TXDMA      (MACIO_BASE + 0x8000)
 #define I2S0_TX_INTNUM  (16 + 0x01)
+#define I2S0_RXDMA      (MACIO_BASE + 0x8100)
+#define I2S0_RX_INTNUM  (16 + 0x02)
 
 /* period ring */
 #define MMA_NPER        4
@@ -39,6 +41,7 @@ struct mma_ring {
     struct mma_dbdma_cmd *cmd;  /* MMA_NPER + 1 commands */
     uint8  *buf[MMA_NPER];
     uint32  phys;               /* physical address of block */
+    uint32  dma;                /* DBDMA channel: I2S0_TXDMA or I2S0_RXDMA */
 };
 
 extern struct ExecIFace *IExec;
@@ -49,14 +52,28 @@ int  hw_rate_index(uint32 freq);
 void hw_init(void);
 int  hw_set_format(uint32 rate);
 int  hw_ring_alloc(struct mma_ring *r);
+int  hw_ring_alloc_in(struct mma_ring *r);
 void hw_ring_free(struct mma_ring *r);
 void hw_dma_start(struct mma_ring *r);
 void hw_dma_stop(void);
+void hw_dma_stop_ring(struct mma_ring *r);
 uint32 hw_dma_status(void);
 int  hw_period_done(struct mma_ring *r, int i);
 void hw_dump(const char *why);
 int  hw_headphones(void);
 void hw_outputs_update(void);
 void hw_outputs_mute(void);
+int  hw_has_volume(void);
+uint32 hw_volume_min(void);
+uint32 hw_volume(void);
+int  hw_set_volume(uint32 vol);
+int  hw_has_record(void);
+int  hw_input(void);
+int  hw_set_input(int in);
+uint32 hw_gain(void);
+int  hw_set_gain(uint32 gain);
+#define MMA_INPUTS      2       /* 0 = line in, 1 = microphone */
+#define MMA_GAIN_MIN    41350   /* -4 dB */
+#define MMA_GAIN_MAX    655360  /* +20 dB */
 
 #endif

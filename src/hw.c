@@ -59,6 +59,7 @@
 #define ACTIVE                  0x0400
 
 #define OUTPUT_MORE             0x0000
+#define INPUT_MORE              0x2000
 #define DBDMA_NOP               0x6000
 #define INTR_ALWAYS             0x0030
 #define BR_ALWAYS               0x000c
@@ -263,8 +264,21 @@ static uint8 kw_wait(void)
 }
 
 /* polled single-byte write to register sub; 0 = acked, -1 = no answer,
- * -2 = timeout */
+ * -2 = timeout. Volume and input changes come from any task that calls
+ * AHI, so the transaction runs in Forbid (a few hundred microseconds). */
+static int kw_write_locked(uint8 addr, uint8 sub, uint8 val);
+
 static int kw_write(uint8 addr, uint8 sub, uint8 val)
+{
+    int r;
+
+    IExec->Forbid();
+    r = kw_write_locked(addr, sub, val);
+    IExec->Permit();
+    return r;
+}
+
+static int kw_write_locked(uint8 addr, uint8 sub, uint8 val)
 {
     uint8 isr;
     int ret = 0, i;
@@ -343,6 +357,135 @@ static void onyx_init(void)
     }
     IExec->DebugPrintF("[macmini.audio] Onyx codec (PowerBook) set up, reset GPIO %02lx\n",
                        (uint32)rd8(GPIO_HW_RESET));
+}
+
+/* --- output volume (Onyx only; the Toonie DAC has none) ---
+ * The DAC attenuation registers (65/66) step 0.5 dB from 0xff = 0 dB down
+ * to 0x81 = -63 dB; 0x80 is the floor Linux uses for "muted". AHI's Fixed
+ * volume (0x10000 = 0 dB) is rounded to the nearest 0.5 dB step without
+ * libm: t starts at the -0.25 dB boundary (10^(-0.25/20) = 63677 / 65536)
+ * and moves down 0.5 dB (10^(-0.5/20) = 61871 / 65536) per step. */
+#define ONYX_ATTEN_MIN_FIXED    46      /* 0x10000 * 10^(-63/20) */
+
+static uint32 out_vol = 43555;          /* -3.5 dB, as onyx_init sets */
+
+static uint8 onyx_atten(uint32 vol)
+{
+    uint64 v = (uint64)vol << 16, t = (uint64)0x10000 * 63677;
+    int steps = 0;
+
+    if (vol >= 0x10000)
+        return 0xff;
+    while (steps < 126 && v < t) {
+        t = (t * 61871) >> 16;
+        steps++;
+    }
+    return 0xff - steps;
+}
+
+int hw_has_volume(void)
+{
+    return onyx_present;
+}
+
+uint32 hw_volume_min(void)
+{
+    return onyx_present ? ONYX_ATTEN_MIN_FIXED : 0x10000;
+}
+
+uint32 hw_volume(void)
+{
+    return onyx_present ? out_vol : 0x10000;
+}
+
+/* 0 mutes both channels (register 68); 1 = done, 0 = no hardware volume */
+int hw_set_volume(uint32 vol)
+{
+    uint8 a = vol ? onyx_atten(vol) : 0x80;
+    int r;
+
+    if (!onyx_present)
+        return 0;
+    if (vol > 0x10000)
+        vol = 0x10000;
+    r = kw_write(ONYX_I2C, 65, a);
+    if (r == 0)
+        r = kw_write(ONYX_I2C, 66, a);
+    if (r == 0)
+        r = kw_write(ONYX_I2C, 68, vol ? 0x00 : 0x03);
+    IExec->DebugPrintF("[macmini.audio] volume %08lx: attenuation %02lx%s (%ld)\n",
+                       vol, (uint32)a, vol ? "" : ", muted", (int32)r);
+    if (r != 0)
+        return 0;
+    out_vol = vol;
+    return 1;
+}
+
+/* --- input (Onyx only) ---
+ * Register 72, ADC control: bit 5 = microphone (0 = line in), bits 0-4 =
+ * 8 + gain in dB, -4..+20 dB (Linux onyx.h). Linux layout 64 wires the
+ * ADC to line in and microphone. AHI's Fixed gain is rounded to whole dB:
+ * gain_steps[k] is the boundary between -4 + k and -3 + k dB. */
+#define ONYX_ADC_MIC    0x20
+
+static const uint32 gain_steps[24] = {
+    43801, 49145, 55142, 61870, 69419, 77890, 87394, 98057, 110022, 123447,
+    138510, 155410, 174373, 195650, 219523, 246309, 276363, 310084, 347920,
+    390373, 438006, 491451, 551417, 618700
+};
+static int in_sel;                      /* 0 = line in, as onyx_init sets */
+static int in_db = -1;                  /* register 72 = 0x07 */
+
+static int adc_write(void)
+{
+    uint8 v = (in_sel ? ONYX_ADC_MIC : 0) | (uint8)(8 + in_db);
+    int r = kw_write(ONYX_I2C, 72, v);
+
+    IExec->DebugPrintF("[macmini.audio] input %s, gain %ld dB: ADC control %02lx (%ld)\n",
+                       in_sel ? "microphone" : "line in", (int32)in_db, (uint32)v, (int32)r);
+    return r == 0;
+}
+
+int hw_has_record(void)
+{
+    return onyx_present;
+}
+
+int hw_input(void)
+{
+    return in_sel;
+}
+
+int hw_set_input(int in)
+{
+    if (!onyx_present || in < 0 || in >= MMA_INPUTS)
+        return 0;
+    in_sel = in;
+    return adc_write();
+}
+
+uint32 hw_gain(void)
+{
+    /* the middle of the step: between its two boundaries */
+    int k = in_db + 4;
+
+    if (k == 0)
+        return MMA_GAIN_MIN;
+    if (k == 24)
+        return MMA_GAIN_MAX;
+    return (gain_steps[k - 1] + gain_steps[k]) / 2;
+}
+
+int hw_set_gain(uint32 gain)
+{
+    int k = 0;
+
+    if (!onyx_present)
+        return 0;
+    while (k < 24 && gain >= gain_steps[k])
+        k++;
+    in_db = k - 4;
+    return adc_write();
 }
 
 void hw_init(void)
@@ -463,7 +606,19 @@ static uint32 phys_of(void *va)
 
 /* one contiguous, locked block: the command list (64-byte aligned), then
    the period buffers */
+static int ring_alloc(struct mma_ring *r, uint32 dma, uint16 cmd);
+
 int hw_ring_alloc(struct mma_ring *r)
+{
+    return ring_alloc(r, I2S0_TXDMA, OUTPUT_MORE);
+}
+
+int hw_ring_alloc_in(struct mma_ring *r)
+{
+    return ring_alloc(r, I2S0_RXDMA, INPUT_MORE);
+}
+
+static int ring_alloc(struct mma_ring *r, uint32 dma, uint16 cmd)
 {
     uint32 cmdbytes = 128, size = cmdbytes + MMA_NPER * MMA_PER_BYTES, i;
     struct mma_dbdma_cmd *c;
@@ -479,12 +634,13 @@ int hw_ring_alloc(struct mma_ring *r)
     if (!r->block)
         return -1;
     r->phys = phys_of(r->block);
+    r->dma = dma;
     r->cmd = (struct mma_dbdma_cmd *)r->block;
     for (i = 0; i < MMA_NPER; i++) {
         r->buf[i] = r->block + cmdbytes + i * MMA_PER_BYTES;
         c = &r->cmd[i];
         st16le(&c->req_count, MMA_PER_BYTES);
-        st16le(&c->command, OUTPUT_MORE | INTR_ALWAYS);
+        st16le(&c->command, cmd | INTR_ALWAYS);
         st32le(&c->phy_addr, r->phys + cmdbytes + i * MMA_PER_BYTES);
         st32le(&c->cmd_dep, 0);
         st16le(&c->res_count, 0);
@@ -498,7 +654,8 @@ int hw_ring_alloc(struct mma_ring *r)
     st16le(&c->res_count, 0);
     st16le(&c->xfer_status, 0);
     IExec->CacheClearE(r->block, size, CACRF_ClearD);
-    IExec->DebugPrintF("[macmini.audio] ring %p phys %08lx, %ld x %ld bytes\n",
+    IExec->DebugPrintF("[macmini.audio] %s ring %p phys %08lx, %ld x %ld bytes\n",
+                       cmd == INPUT_MORE ? "input" : "output",
                        r->block, r->phys, (uint32)MMA_NPER, (uint32)MMA_PER_BYTES);
     return 0;
 }
@@ -510,29 +667,39 @@ void hw_ring_free(struct mma_ring *r)
     r->block = NULL;
 }
 
-void hw_dma_stop(void)
+static void dma_stop(uint32 ch)
 {
     int n;
 
-    wr32le(I2S0_TXDMA + DBDMA_CONTROL, (RUN | PAUSE | FLUSH | WAKE | DEAD) << 16);
-    for (n = 0; n < 1000 && (rd32le(I2S0_TXDMA + DBDMA_STATUS) & ACTIVE); n++)
+    wr32le(ch + DBDMA_CONTROL, (RUN | PAUSE | FLUSH | WAKE | DEAD) << 16);
+    for (n = 0; n < 1000 && (rd32le(ch + DBDMA_STATUS) & ACTIVE); n++)
         udelay(10);
+}
+
+void hw_dma_stop(void)
+{
+    dma_stop(I2S0_TXDMA);
+}
+
+void hw_dma_stop_ring(struct mma_ring *r)
+{
+    dma_stop(r->dma ? r->dma : I2S0_TXDMA);
 }
 
 void hw_dma_start(struct mma_ring *r)
 {
     int i;
 
-    hw_dma_stop();
+    dma_stop(r->dma);
     for (i = 0; i < MMA_NPER; i++)
         st16le(&r->cmd[i].xfer_status, 0);
     IExec->CacheClearE(r->block, 128 + MMA_NPER * MMA_PER_BYTES, CACRF_ClearD);
-    wr32le(I2S0_TXDMA + DBDMA_INTR_SEL, 0);         /* interrupt on INTR_ALWAYS only */
-    wr32le(I2S0_TXDMA + DBDMA_BR_SEL, 0);
-    wr32le(I2S0_TXDMA + DBDMA_WAIT_SEL, 0);
-    wr32le(I2S0_TXDMA + DBDMA_CMDPTR_HI, 0);
-    wr32le(I2S0_TXDMA + DBDMA_CMDPTR, r->phys);
-    wr32le(I2S0_TXDMA + DBDMA_CONTROL, (RUN << 16) | RUN);
+    wr32le(r->dma + DBDMA_INTR_SEL, 0);             /* interrupt on INTR_ALWAYS only */
+    wr32le(r->dma + DBDMA_BR_SEL, 0);
+    wr32le(r->dma + DBDMA_WAIT_SEL, 0);
+    wr32le(r->dma + DBDMA_CMDPTR_HI, 0);
+    wr32le(r->dma + DBDMA_CMDPTR, r->phys);
+    wr32le(r->dma + DBDMA_CONTROL, (RUN << 16) | RUN);
 }
 
 uint32 hw_dma_status(void)

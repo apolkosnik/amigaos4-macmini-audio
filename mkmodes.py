@@ -29,8 +29,8 @@ AHIDB_Realtime = TB + 125
 HWID = 0x00F4  # not an allocated AHI hardware ID; local use
 
 MODES = [
-    (HWID << 16 | 0x0001, 'MacMini:16 bit stereo++', True, True),
-    (HWID << 16 | 0x0002, 'MacMini:16 bit mono', False, False),
+    (HWID << 16 | 0x0001, 'Mac G4:16 bit stereo++', True, True),
+    (HWID << 16 | 0x0002, 'Mac G4:16 bit mono', False, False),
 ]
 
 
