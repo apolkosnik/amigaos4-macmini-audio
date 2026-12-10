@@ -27,8 +27,8 @@
 #include "hw.h"
 
 #define VERSION   6
-#define REVISION  4
-#define VSTRING   "macmini.audio 6.4 (9.12.2026)\r\n"
+#define REVISION  5
+#define VSTRING   "macmini.audio 6.5 (9.12.2026)\r\n"
 
 struct ExecIFace *IExec;
 struct UtilityIFace *IUtility;
@@ -447,9 +447,11 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
     case AHIDB_Version:         return (LONG)VSTRING;
     case AHIDB_Annotation:
         hw_ensure();
-        return (LONG)(hw_has_volume()
-            ? "PowerBook G4 built-in audio (I2S, Onyx codec).\nPlayback and recording (line in, microphone), 16 bit stereo."
-            : "Mac mini G4 built-in audio (I2S, Toonie DAC).\nPlayback only, 16 bit stereo.");
+        switch (hw_codec()) {
+        case 1:  return (LONG)"PowerBook G4 built-in audio (I2S, Onyx codec).\nPlayback and recording (line in, microphone), 16 bit stereo.";
+        case 2:  return (LONG)"PowerBook G4 built-in audio (I2S, TAS3004 codec).\nPlayback only, 16 bit stereo.";
+        default: return (LONG)"Mac mini G4 built-in audio (I2S, Toonie DAC).\nPlayback only, 16 bit stereo.";
+        }
     case AHIDB_Record:
     case AHIDB_FullDuplex:      hw_ensure(); return hw_has_record();
     case AHIDB_Realtime:        return TRUE;

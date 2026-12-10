@@ -43,7 +43,22 @@
    0x22), Linux connection topaz_input; combo-in-sense@b (extint-gpio03)
    detects an optical plug in the line-in jack. Unused.
 
-## Both machines
+## PowerBook5,6 (TAS3004, layout-id 70)
+
+Playback works since 6.5 (tested by ear, AHI and a direct DMA tone).
+- **Volume slider:** check AHI Prefs shows -70..0 dB and changes the level.
+- **Headphone switching:** GPIOs as on the Mac mini (amp-mute 0x70,
+  headphone-mute 0x6f, headphone-detect 0x67); not tested.
+- **Bass / treble / DRC:** the TAS3004 has them (registers 5, 6, 2); set
+  to 0 dB / off. Not exposed in AHI.
+- **No recording:** the TAS3004 has no ADC; line in and microphone only
+  reach its analog mixer (mixer slot 2, "Monitor" in Linux).
+- **Keyboard keys:** volume/mute (F3-F5), brightness (F1/F2) and eject
+  probably arrive as plain F-keys from the internal USB keyboard (as Linux
+  hid-apple implies); not checked yet. They would need a commodity
+  (volume, eject) and a PMU backlight command (brightness).
+
+## All machines
 
 - Needs a kernel that delivers the Mac interrupts; that patch is Hyperion
   code and not public.

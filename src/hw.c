@@ -266,23 +266,39 @@ static uint8 kw_wait(void)
 /* polled single-byte write to register sub; 0 = acked, -1 = no answer,
  * -2 = timeout. Volume and input changes come from any task that calls
  * AHI, so the transaction runs in Forbid (a few hundred microseconds). */
-static int kw_write_locked(uint8 addr, uint8 sub, uint8 val);
+static int kw_write_block_locked(uint8 addr, uint8 sub, const uint8 *buf, int len);
 
-static int kw_write(uint8 addr, uint8 sub, uint8 val)
+static int kw_write_block(uint8 addr, uint8 sub, const uint8 *buf, int len)
 {
     int r;
 
     IExec->Forbid();
-    r = kw_write_locked(addr, sub, val);
+    r = kw_write_block_locked(addr, sub, buf, len);
     IExec->Permit();
     return r;
 }
 
-static int kw_write_locked(uint8 addr, uint8 sub, uint8 val)
+static int kw_write(uint8 addr, uint8 sub, uint8 val)
+{
+    return kw_write_block(addr, sub, &val, 1);
+}
+
+/* the KeyWest state machine (Linux i2c-powermac.c), polled: after the
+ * address phase each acked byte raises DATA; the next byte goes out, or
+ * STOP after the last one */
+static int kw_write_block_locked(uint8 addr, uint8 sub, const uint8 *buf, int len)
 {
     uint8 isr;
     int ret = 0, i;
 
+    /* a STOP requested while the bus was already idle stays latched and
+       would end this transfer right after the address byte */
+    if (kw_rd(KW_CONTROL) & KW_CTL_STOP) {
+        for (i = 0; i < 100 && (kw_rd(KW_CONTROL) & KW_CTL_STOP); i++)
+            udelay(10);
+        if (kw_rd(KW_CONTROL) & KW_CTL_STOP)
+            kw_wr(KW_CONTROL, 0);
+    }
     kw_wr(KW_MODE, KW_MODE_STDSUB);
     kw_wr(KW_ADDR, addr & 0xfe);
     kw_wr(KW_SUBADDR, sub);
@@ -294,18 +310,26 @@ static int kw_write_locked(uint8 addr, uint8 sub, uint8 val)
         ret = -2;
     else if (!(kw_rd(KW_STATUS) & KW_STAT_AAK)) {
         ret = -1;
-        kw_wr(KW_CONTROL, KW_CTL_STOP);
+        /* no answer: the controller stops by itself (ADDR and STOP
+           together); asking again would leave a STOP latched */
+        if (!(isr & KW_IRQ_STOP))
+            kw_wr(KW_CONTROL, KW_CTL_STOP);
     } else
-        kw_wr(KW_DATA, val);
+        kw_wr(KW_DATA, *buf++);
     kw_wr(KW_ISR, KW_IRQ_ADDR);
 
-    if (ret == 0) {
+    while (ret == 0 && len > 0) {
+        len--;
         isr = kw_wait();
         if (!(isr & KW_IRQ_DATA))
             ret = -2;
-        else if (!(kw_rd(KW_STATUS) & KW_STAT_AAK))
+        else if (!(kw_rd(KW_STATUS) & KW_STAT_AAK)) {
             ret = -1;
-        kw_wr(KW_CONTROL, KW_CTL_STOP);
+            kw_wr(KW_CONTROL, KW_CTL_STOP);
+        } else if (len > 0)
+            kw_wr(KW_DATA, *buf++);
+        else
+            kw_wr(KW_CONTROL, KW_CTL_STOP);
         kw_wr(KW_ISR, KW_IRQ_DATA);
     }
     if (ret != -2) {
@@ -366,6 +390,7 @@ static void onyx_init(void)
  * libm: t starts at the -0.25 dB boundary (10^(-0.25/20) = 63677 / 65536)
  * and moves down 0.5 dB (10^(-0.5/20) = 61871 / 65536) per step. */
 #define ONYX_ATTEN_MIN_FIXED    46      /* 0x10000 * 10^(-63/20) */
+#define TAS_VOL_MIN_FIXED       21      /* TAS3004: 0x10000 * 10^(-70/20) */
 
 static uint32 out_vol = 43555;          /* -3.5 dB, as onyx_init sets */
 
@@ -383,19 +408,28 @@ static uint8 onyx_atten(uint32 vol)
     return 0xff - steps;
 }
 
+static int tas_present;
+static int tas_write_vol(uint32 vol);
+
+/* 0 = Toonie (Mac mini), 1 = Onyx (PowerBook5,7), 2 = TAS3004 (5,6) */
+int hw_codec(void)
+{
+    return onyx_present ? 1 : tas_present ? 2 : 0;
+}
+
 int hw_has_volume(void)
 {
-    return onyx_present;
+    return onyx_present || tas_present;
 }
 
 uint32 hw_volume_min(void)
 {
-    return onyx_present ? ONYX_ATTEN_MIN_FIXED : 0x10000;
+    return onyx_present ? ONYX_ATTEN_MIN_FIXED : tas_present ? TAS_VOL_MIN_FIXED : 0x10000;
 }
 
 uint32 hw_volume(void)
 {
-    return onyx_present ? out_vol : 0x10000;
+    return hw_has_volume() ? out_vol : 0x10000;
 }
 
 /* 0 mutes both channels (register 68); 1 = done, 0 = no hardware volume */
@@ -404,10 +438,19 @@ int hw_set_volume(uint32 vol)
     uint8 a = vol ? onyx_atten(vol) : 0x80;
     int r;
 
-    if (!onyx_present)
-        return 0;
     if (vol > 0x10000)
         vol = 0x10000;
+    if (tas_present) {
+        /* the volume register is linear: 0 = mute, 0x010000 = 0 dB */
+        r = tas_write_vol(vol);
+        IExec->DebugPrintF("[macmini.audio] TAS3004 volume %08lx (%ld)\n", vol, (int32)r);
+        if (r != 0)
+            return 0;
+        out_vol = vol;
+        return 1;
+    }
+    if (!onyx_present)
+        return 0;
     r = kw_write(ONYX_I2C, 65, a);
     if (r == 0)
         r = kw_write(ONYX_I2C, 66, a);
@@ -488,6 +531,102 @@ int hw_set_gain(uint32 gain)
     return adc_write();
 }
 
+/* --- PowerBook5,6 (layout-id 70): TAS3004 codec ---
+ * At I2C 0x6a (8-bit form) on the same KeyWest bus, with the Mac mini's
+ * mute/detect GPIOs and the 5,7's hw-reset (0x75, data 0 = in reset).
+ * Set-up as Linux's tas.c tas_reset_init: reset, 64 fs bit clock, I2S
+ * 24 bit, DRC off, bass and treble 0 dB, analog powered up, input A.
+ * Linux leaves the volume and the mixer at 0 (silent) for user space:
+ * here the PCM mixer slot is 0 dB and the volume is AHI's output volume.
+ * The TAS3004 has no ADC: its inputs only reach the analog mixer, so no
+ * recording. Volume (reg 4, 2 x 24 bit) is 0x010000 at 0 dB, i.e. AHI's
+ * Fixed value as it is; the mixer (reg 7/8, 3 x 24 bit) is 0x100000. */
+#define TAS_I2C         0x6a
+#define TAS_REG_MCS     0x01
+#define TAS_REG_DRC     0x02
+#define TAS_REG_VOL     0x04
+#define TAS_REG_TREBLE  0x05
+#define TAS_REG_BASS    0x06
+#define TAS_REG_LMIX    0x07
+#define TAS_REG_RMIX    0x08
+#define TAS_REG_ACR     0x40
+#define TAS_REG_MCS2    0x43
+#define TAS_MCS_I2S_64_24 0x63          /* SCLK64 | I2S | 24 bit */
+#define TAS_ACR_PDOWN   0x01
+#define TAS_TONE_0DB    114             /* tas3004_treble_table[36] */
+
+static void gpio_reset(int in_reset)
+{
+    wr8(GPIO_HW_RESET, (rd8(GPIO_HW_RESET) & ~GPIO_OUT_DATA) | GPIO_OUT_ENABLE |
+                       (in_reset ? 0 : GPIO_OUT_DATA));
+}
+
+static int tas_write_vol(uint32 vol)
+{
+    uint8 b[6];
+
+    if (vol > 0xffffff)
+        vol = 0xffffff;
+    b[0] = b[3] = vol >> 16;
+    b[1] = b[4] = vol >> 8;
+    b[2] = b[5] = vol;
+    return kw_write_block(TAS_I2C, TAS_REG_VOL, b, 6);
+}
+
+static void tas_init(void)
+{
+    static const uint8 drc[6] = { 0x51, 0x02, 0x77, 0xb0, 0x60, 0xa0 };  /* off */
+    static const uint8 mix[9] = { 0x10, 0x00, 0x00, 0, 0, 0, 0, 0, 0 };  /* PCM 0 dB */
+    uint8 amp = rd8(GPIO_AMP_MUTE), hp = rd8(GPIO_HP_MUTE);
+    int r;
+
+    /* the PowerBook5,6's firmware leaves the TAS3004 in reset (hw-reset an
+       output at data 0: GPIO 04), where it does not answer on I2C. Take it
+       out first, but only where the firmware made the pin an output: on
+       the Mac mini nothing drives it */
+    if ((rd8(GPIO_HW_RESET) & (GPIO_OUT_ENABLE | GPIO_OUT_DATA)) == GPIO_OUT_ENABLE) {
+        IExec->DebugPrintF("[macmini.audio] codec reset line held (GPIO %02lx): releasing\n",
+                           (uint32)rd8(GPIO_HW_RESET));
+        gpio_reset(0);
+        udelay(10000);
+    }
+    /* probe: only the PowerBook5,6's TAS3004 answers at 0x6a */
+    r = kw_write(TAS_I2C, TAS_REG_ACR, TAS_ACR_PDOWN);
+    if (r != 0) {
+        IExec->DebugPrintF("[macmini.audio] no TAS3004 at I2C %02lx (%ld)\n",
+                           (uint32)TAS_I2C, (int32)r);
+        return;
+    }
+    gpio_mute(GPIO_AMP_MUTE, 1);
+    gpio_mute(GPIO_HP_MUTE, 1);
+    udelay(5000);
+    gpio_reset(0);
+    udelay(5000);
+    gpio_reset(1);
+    udelay(20000);
+    gpio_reset(0);
+    udelay(10000);
+    wr8(GPIO_AMP_MUTE, amp);
+    wr8(GPIO_HP_MUTE, hp);
+
+    r = kw_write(TAS_I2C, TAS_REG_MCS, TAS_MCS_I2S_64_24);
+    if (!r) r = kw_write(TAS_I2C, TAS_REG_ACR, TAS_ACR_PDOWN);
+    if (!r) r = kw_write(TAS_I2C, TAS_REG_MCS2, 0);
+    if (!r) r = kw_write_block(TAS_I2C, TAS_REG_DRC, drc, 6);
+    if (!r) r = kw_write(TAS_I2C, TAS_REG_TREBLE, TAS_TONE_0DB);
+    if (!r) r = kw_write(TAS_I2C, TAS_REG_BASS, TAS_TONE_0DB);
+    if (!r) r = kw_write_block(TAS_I2C, TAS_REG_LMIX, mix, 9);
+    if (!r) r = kw_write_block(TAS_I2C, TAS_REG_RMIX, mix, 9);
+    if (!r) r = tas_write_vol(out_vol);
+    if (!r) r = kw_write(TAS_I2C, TAS_REG_ACR, 0);  /* analog on, input A */
+    if (r) {
+        IExec->DebugPrintF("[macmini.audio] TAS3004 set-up failed (%ld)\n", (int32)r);
+        return;
+    }
+    tas_present = 1;
+    IExec->DebugPrintF("[macmini.audio] TAS3004 codec (PowerBook5,6) set up, volume %08lx\n", out_vol);
+}
+
 void hw_init(void)
 {
     hw_dump("before init");
@@ -498,6 +637,8 @@ void hw_init(void)
     fcr_set(KEYLARGO_FCR1, KL1_I2S0_ENABLE | KL1_I2S0_CELL_ENABLE);
     IExec->Enable();
     onyx_init();
+    if (!onyx_present)
+        tas_init();
     hw_dump("after init");
 }
 

@@ -12,6 +12,13 @@ it up (unmuted, -3.5 dB); the speaker, jack and headphone-detect GPIOs are
 at the same addresses as on the Mac mini. Tested by ear with AHI playback
 from AmigaOS 4.1.
 
+Since 6.5 it also works on the 15" PowerBook G4 of early 2005
+(PowerBook5,6), whose codec is a TAS3004 at I2C address 0x6a. Its firmware
+leaves the codec held in reset; the driver releases it, resets it and sets
+it up as Linux's `tas.c` does, with the PCM mixer at 0 dB and the volume
+under AHI's control (-70 to 0 dB). Tested by ear with AHI playback. The
+TAS3004 has no ADC, so there is no recording on this machine.
+
 **Status:** experimental. Playback has been tested on one real
 Mac Mini G4 running AmigaOS 4.1 with a kernel patched to deliver the Mac
 Mini's interrupts, which is not public (see
@@ -44,7 +51,7 @@ volume. AHI's own (software) volume still works.
 
 ## Requirements
 
-- A Mac Mini G4 or a PowerBook5,7. The driver addresses the MacIO chip at
+- A Mac Mini G4, a PowerBook5,6 or a PowerBook5,7. The driver addresses the MacIO chip at
   its fixed physical address `0x80000000` and does not check the machine
   type, so do not install it on anything else.
 - A kernel that delivers OpenPIC interrupts with AmigaOS interrupt number
@@ -127,12 +134,13 @@ The register values and clock divisor encodings follow the Linux
 
 ## Known gaps
 
-- Mac mini: no recording (it has no audio input). PowerBook5,7: since
+- Mac mini and PowerBook5,6: no recording (no audio input or ADC). PowerBook5,7: since
   6.4, recording from line in or the microphone, with input gain from -4
   to +20 dB in 1 dB steps, at the playback rate. Not yet tested on the
   machine.
 - Mac mini: no hardware volume or mute control from AHI (the Toonie DAC
-  has none). The PowerBook's Onyx codec has it (since 6.3, not yet tested
+  has none). PowerBook5,6 (TAS3004): -70 to 0 dB since 6.5. The
+  PowerBook5,7's Onyx codec has it (since 6.3, not yet tested
   on the machine): AHI Prefs shows an output volume from -63 to 0 dB in
   0.5 dB steps.
 - The AHI audio ID uses hardware ID `0x00F4`, which is not an officially

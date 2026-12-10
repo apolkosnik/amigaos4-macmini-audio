@@ -63,6 +63,7 @@ void hw_dump(const char *why);
 int  hw_headphones(void);
 void hw_outputs_update(void);
 void hw_outputs_mute(void);
+int  hw_codec(void);
 int  hw_has_volume(void);
 uint32 hw_volume_min(void);
 uint32 hw_volume(void);
