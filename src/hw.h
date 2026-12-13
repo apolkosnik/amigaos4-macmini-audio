@@ -68,6 +68,8 @@ int  hw_has_volume(void);
 uint32 hw_volume_min(void);
 uint32 hw_volume(void);
 int  hw_set_volume(uint32 vol);
+uint32 hw_master(void);
+int  hw_set_master(uint32 vol);
 int  hw_has_record(void);
 int  hw_input(void);
 int  hw_set_input(int in);

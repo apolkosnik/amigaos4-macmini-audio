@@ -394,6 +394,12 @@ static void onyx_init(void)
 
 static uint32 out_vol = 43555;          /* -3.5 dB, as onyx_init sets */
 
+/* A second factor on top of AHI's output volume. AHI sets the output
+ * volume back to its preferences value whenever a program allocates
+ * audio, so a volume key can't use it; the master volume is the driver's
+ * own, stays until the next boot, and is what the keys change. */
+static uint32 master_vol = 0x10000;
+
 static uint8 onyx_atten(uint32 vol)
 {
     uint64 v = (uint64)vol << 16, t = (uint64)0x10000 * 63677;
@@ -433,24 +439,26 @@ uint32 hw_volume(void)
 }
 
 /* 0 mutes both channels (register 68); 1 = done, 0 = no hardware volume */
-int hw_set_volume(uint32 vol)
+static int write_volume(uint32 ahi_vol, uint32 master)
 {
-    uint8 a = vol ? onyx_atten(vol) : 0x80;
+    uint32 vol;
+    uint8 a;
     int r;
 
-    if (vol > 0x10000)
-        vol = 0x10000;
+    if (ahi_vol > 0x10000)
+        ahi_vol = 0x10000;
+    if (master > 0x10000)
+        master = 0x10000;
+    vol = (uint32)(((uint64)ahi_vol * master) >> 16);
     if (tas_present) {
         /* the volume register is linear: 0 = mute, 0x010000 = 0 dB */
         r = tas_write_vol(vol);
         IExec->DebugPrintF("[macmini.audio] TAS3004 volume %08lx (%ld)\n", vol, (int32)r);
-        if (r != 0)
-            return 0;
-        out_vol = vol;
-        return 1;
+        return r == 0;
     }
     if (!onyx_present)
         return 0;
+    a = vol ? onyx_atten(vol) : 0x80;
     r = kw_write(ONYX_I2C, 65, a);
     if (r == 0)
         r = kw_write(ONYX_I2C, 66, a);
@@ -458,9 +466,32 @@ int hw_set_volume(uint32 vol)
         r = kw_write(ONYX_I2C, 68, vol ? 0x00 : 0x03);
     IExec->DebugPrintF("[macmini.audio] volume %08lx: attenuation %02lx%s (%ld)\n",
                        vol, (uint32)a, vol ? "" : ", muted", (int32)r);
-    if (r != 0)
+    return r == 0;
+}
+
+int hw_set_volume(uint32 vol)
+{
+    if (vol > 0x10000)
+        vol = 0x10000;
+    if (!write_volume(vol, master_vol))
         return 0;
     out_vol = vol;
+    return 1;
+}
+
+uint32 hw_master(void)
+{
+    return hw_has_volume() ? master_vol : 0x10000;
+}
+
+/* 0 mutes; 1 = done, 0 = no hardware volume */
+int hw_set_master(uint32 vol)
+{
+    if (vol > 0x10000)
+        vol = 0x10000;
+    if (!write_volume(out_vol, vol))
+        return 0;
+    master_vol = vol;
     return 1;
 }
 

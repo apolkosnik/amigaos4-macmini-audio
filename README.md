@@ -140,9 +140,21 @@ The register values and clock divisor encodings follow the Linux
   machine.
 - Mac mini: no hardware volume or mute control from AHI (the Toonie DAC
   has none). PowerBook5,6 (TAS3004): -70 to 0 dB since 6.5. The
-  PowerBook5,7's Onyx codec has it (since 6.3, not yet tested
-  on the machine): AHI Prefs shows an output volume from -63 to 0 dB in
-  0.5 dB steps.
+  PowerBook5,7's Onyx codec has it (since 6.3): AHI Prefs shows an
+  output volume from -63 to 0 dB in 0.5 dB steps. The codec's volume
+  itself is tested on the machine (through the master volume below);
+  the slider in AHI Prefs is not.
+- Master volume (since 6.6, where there is a hardware volume): AHI sets
+  its output volume back to the preferences value every time a program
+  allocates audio, so volume keys can't use it. The driver has a second
+  factor for them that AHI never touches: open `macmini.audio` as a
+  library, get its `main` interface and call
+  `AHIsub_HardwareControl(attr, value, NULL)` with `0x8d4d4101` to set
+  it (0x10000 = unchanged, 0 = mute), `0x8d4d4102` to read it, and
+  `0x8d4d4103` for the smallest value above mute (0x10000 if the
+  hardware has no volume). It is 100 % after every boot. The `MediaKeys`
+  commodity of https://github.com/apolkosnik/amigaos4-pbkbd uses it for
+  the PowerBook's volume keys; tested on the PowerBook5,7.
 - The AHI audio ID uses hardware ID `0x00F4`, which is not an officially
   allocated AHI ID.
 - No power management or sleep.

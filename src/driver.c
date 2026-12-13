@@ -27,8 +27,8 @@
 #include "hw.h"
 
 #define VERSION   6
-#define REVISION  5
-#define VSTRING   "macmini.audio 6.5 (9.12.2026)\r\n"
+#define REVISION  6
+#define VSTRING   "macmini.audio 6.6 (13.12.2026)\r\n"
 
 struct ExecIFace *IExec;
 struct UtilityIFace *IUtility;
@@ -471,6 +471,15 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
     return def;
 }
 
+/* The driver's own controls, for a program that opens macmini.audio as a
+ * library and calls AHIsub_HardwareControl() itself (ac is not used and
+ * may be NULL). The master volume is a factor on AHI's output volume,
+ * 0x10000 = unchanged, 0 = mute; it is not touched by AHI. _Min is the
+ * smallest volume above mute, 0x10000 if there is no hardware volume. */
+#define MMAC_MasterVolume       0x8d4d4101
+#define MMAC_MasterVolume_Query 0x8d4d4102
+#define MMAC_MasterVolume_Min   0x8d4d4103
+
 static LONG _HardwareControl(struct AHIsubIFace *Self, ULONG attr, LONG arg, struct AHIAudioCtrlDrv *ac)
 {
     switch (attr) {
@@ -480,6 +489,15 @@ static LONG _HardwareControl(struct AHIsubIFace *Self, ULONG attr, LONG arg, str
     case AHIC_OutputVolume_Query:
         hw_ensure();
         return hw_volume();
+    case MMAC_MasterVolume:
+        hw_ensure();
+        return hw_set_master(arg) ? TRUE : FALSE;
+    case MMAC_MasterVolume_Query:
+        hw_ensure();
+        return hw_master();
+    case MMAC_MasterVolume_Min:
+        hw_ensure();
+        return hw_volume_min();
     case AHIC_Output_Query:
         return 0;
     case AHIC_Input:
