@@ -268,12 +268,63 @@ static uint8 kw_wait(void)
  * AHI, so the transaction runs in Forbid (a few hundred microseconds). */
 static int kw_write_block_locked(uint8 addr, uint8 sub, const uint8 *buf, int len);
 
+/* bring the controller back to idle after a transfer that did not end:
+ * a pending STOP is acknowledged; a transfer still open (XADDR set, or an
+ * address or data interrupt waiting) is ended with a STOP */
+static void kw_recover(void)
+{
+    uint8 ctl, isr;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        ctl = kw_rd(KW_CONTROL);
+        isr = kw_rd(KW_ISR) & KW_IRQ_MASK;
+        if (!(ctl & KW_CTL_XADDR) && !isr)
+            break;
+        if (isr & KW_IRQ_STOP) {
+            kw_wr(KW_ISR, KW_IRQ_MASK);
+            continue;
+        }
+        kw_wr(KW_CONTROL, KW_CTL_STOP);
+        kw_wr(KW_ISR, isr & (KW_IRQ_ADDR | KW_IRQ_DATA));
+        if (kw_wait() & KW_IRQ_STOP) {
+            kw_wr(KW_ISR, KW_IRQ_STOP);
+            udelay(100);
+        }
+    }
+}
+
+/* The PowerBook5,6's TAS3004 keeps the bus for about 10.3 ms after a
+ * volume write (measured: the controller raises STOP once right away and
+ * again when the bus is really free). A transfer started in that time
+ * never sends its address; it used to return -2 and leave XADDR latched,
+ * and every later write failed. So: wait out the rest of that time before
+ * the next transfer (outside Forbid), and if a transfer times out anyway,
+ * put the controller back to idle and try again. */
+#define KW_TB_PER_US    42
+#define TAS_VOL_HOLD_US 11000
+static uint32 kw_hold_tb;
+static int kw_hold;
+
 static int kw_write_block(uint8 addr, uint8 sub, const uint8 *buf, int len)
 {
-    int r;
+    uint32 now;
+    int r, i;
 
+    while (kw_hold) {
+        __asm__ volatile ("mftb %0" : "=r" (now));
+        if (now - kw_hold_tb >= TAS_VOL_HOLD_US * KW_TB_PER_US)
+            break;
+    }
     IExec->Forbid();
+    kw_hold = 0;
     r = kw_write_block_locked(addr, sub, buf, len);
+    for (i = 0; r == -2 && i < 2; i++) {
+        kw_recover();
+        r = kw_write_block_locked(addr, sub, buf, len);
+    }
+    if (r == -2)
+        kw_recover();
     IExec->Permit();
     return r;
 }
@@ -595,13 +646,17 @@ static void gpio_reset(int in_reset)
 static int tas_write_vol(uint32 vol)
 {
     uint8 b[6];
+    int r;
 
     if (vol > 0xffffff)
         vol = 0xffffff;
     b[0] = b[3] = vol >> 16;
     b[1] = b[4] = vol >> 8;
     b[2] = b[5] = vol;
-    return kw_write_block(TAS_I2C, TAS_REG_VOL, b, 6);
+    r = kw_write_block(TAS_I2C, TAS_REG_VOL, b, 6);
+    __asm__ volatile ("mftb %0" : "=r" (kw_hold_tb));
+    kw_hold = 1;
+    return r;
 }
 
 static void tas_init(void)
