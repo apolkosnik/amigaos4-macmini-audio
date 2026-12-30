@@ -38,7 +38,19 @@ build/MACMINI: mkmodes.py
 	@mkdir -p build
 	$(PYTHON) mkmodes.py $@
 
+# the Power Mac G5 (PowerMac11,2 only, see src/g5.h)
+g5: build/g5.audio build/G5
+
+build/g5.audio: src/driver.c src/hw.c src/hw.h src/g5.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DMMA_G5 $(LIBLD) -o $@.debug src/driver.c src/hw.c $(LIBS)
+	$(CROSS)strip --strip-debug -o $@ $@.debug
+
+build/G5: mkmodes.py
+	@mkdir -p build
+	$(PYTHON) mkmodes.py $@ G5
+
 clean:
 	rm -rf build
 
-.PHONY: all clean
+.PHONY: all g5 clean

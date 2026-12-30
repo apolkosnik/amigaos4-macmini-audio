@@ -7,7 +7,7 @@ IFF FORM AHIM: AUDN = driver name (C string), then one AUDM per mode: a big
 endian TagItem list ending in TAG_DONE, followed by the mode name; the
 AHIDB_Name tag holds the name's offset from the start of the AUDM data
 (ahi.device relocates it).
-usage: python3 -I mkmodes.py <out>
+usage: python3 -I mkmodes.py <out> [G5]
 """
 import struct
 import sys
@@ -26,11 +26,15 @@ AHIDB_Record = TB + 114
 AHIDB_FullDuplex = TB + 129
 AHIDB_Realtime = TB + 125
 
+G5 = len(sys.argv) > 2 and sys.argv[2] == 'G5'
+DRIVER = b'g5' if G5 else b'macmini'
+MAC = 'Mac G5' if G5 else 'Mac G4'
+
 HWID = 0x00F4  # not an allocated AHI hardware ID; local use
 
 MODES = [
-    (HWID << 16 | 0x0001, 'Mac G4:16 bit stereo++', True, True),
-    (HWID << 16 | 0x0002, 'Mac G4:16 bit mono', False, False),
+    (HWID << 16 | 0x0001, MAC + ':16 bit stereo++', True, True),
+    (HWID << 16 | 0x0002, MAC + ':16 bit mono', False, False),
 ]
 
 
@@ -62,7 +66,7 @@ def audm(aid, name, stereo, pan):
 
 
 def main():
-    body = b'AHIM' + chunk(b'AUDN', b'macmini\0')
+    body = b'AHIM' + chunk(b'AUDN', DRIVER + b'\0')
     for aid, name, stereo, pan in MODES:
         body += chunk(b'AUDM', audm(aid, name, stereo, pan))
     data = b'FORM' + struct.pack('>I', len(body)) + body

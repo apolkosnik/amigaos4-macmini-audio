@@ -21,14 +21,25 @@
 #include <devices/ahi.h>
 #include <libraries/ahi_sub.h>
 #include <proto/exec.h>
+#ifdef MMA_G5
+#include <devices/timer.h>
+#include <exec/ports.h>
+#endif
 #include <proto/utility.h>
 #include <interfaces/ahi_sub.h>
 
 #include "hw.h"
 
 #define VERSION   6
+#ifdef MMA_G5
+#define REVISION  8
+#define DRVNAME   "g5.audio"
+#define VSTRING   "g5.audio 6.8 (30.12.2026)\r\n"
+#else
 #define REVISION  7
+#define DRVNAME   "macmini.audio"
 #define VSTRING   "macmini.audio 6.7 (14.12.2026)\r\n"
+#endif
 
 struct ExecIFace *IExec;
 struct UtilityIFace *IUtility;
@@ -64,6 +75,12 @@ struct mma {
     int recording;
     int rhw_installed;
     uint32 rperiods, roverruns;
+#ifdef MMA_G5
+    struct Interrupt tint;      /* the timer's software interrupt */
+    struct MsgPort *tport;
+    struct TimeRequest *treq;
+    volatile int polling;
+#endif
 };
 
 static int hw_ready;
@@ -170,6 +187,71 @@ static uint32 hw_handler(struct ExceptionContext *ctx, struct ExecBase *sb, stru
     return any;
 }
 
+#ifdef MMA_G5
+/* mac-io's interrupts do not reach the processor on the G5: a timer request
+   comes back every 5 ms as a software interrupt and looks for finished
+   periods (21 to 32 ms each, four in the ring) */
+#define POLL_US 5000
+
+static void poll_again(struct mma *m)
+{
+    m->treq->Request.io_Command = TR_ADDREQUEST;
+    m->treq->Time.Seconds = 0;
+    m->treq->Time.Microseconds = POLL_US;
+    IExec->SendIO((struct IORequest *)m->treq);
+}
+
+static uint32 poll_handler(struct ExceptionContext *ctx, struct ExecBase *sb, struct mma *m)
+{
+    if (!IExec->GetMsg(m->tport) || !m->polling)
+        return 0;
+    poll_again(m);                      /* first: mixing takes time */
+    hw_handler(ctx, sb, m);
+    return 0;
+}
+
+static void poll_stop(struct mma *m)
+{
+    if (m->polling) {
+        m->polling = 0;
+        while (!IExec->CheckIO((struct IORequest *)m->treq))
+            IExec->AbortIO((struct IORequest *)m->treq);
+    }
+    if (m->treq) {
+        if (m->treq->Request.io_Device)
+            IExec->CloseDevice((struct IORequest *)m->treq);
+        IExec->FreeSysObject(ASOT_IOREQUEST, m->treq);
+        m->treq = NULL;
+    }
+    if (m->tport)
+        IExec->FreeSysObject(ASOT_PORT, m->tport);
+    m->tport = NULL;
+}
+
+static int poll_start(struct mma *m)
+{
+    m->tint.is_Node.ln_Type = NT_INTERRUPT;
+    m->tint.is_Node.ln_Pri = 32;
+    m->tint.is_Node.ln_Name = (STRPTR)DRVNAME " timer";
+    m->tint.is_Data = m;
+    m->tint.is_Code = (APTR)poll_handler;
+    m->tport = IExec->AllocSysObjectTags(ASOT_PORT, ASOPORT_Action, PA_SOFTINT, ASOPORT_AllocSig, FALSE,
+                                         ASOPORT_Target, &m->tint, TAG_DONE);
+    m->treq = m->tport ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof *m->treq,
+                                                   ASOIOR_ReplyPort, m->tport, TAG_DONE) : NULL;
+    if (!m->treq)
+        return -1;
+    m->treq->Request.io_Device = NULL;
+    if (IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)m->treq, 0)) {
+        m->treq->Request.io_Device = NULL;
+        return -1;
+    }
+    m->polling = 1;
+    poll_again(m);
+    return 0;
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 
 /* input DMA interrupt (OpenPIC source 2, edge) */
@@ -275,6 +357,10 @@ static void stop_play(struct mma *m)
         IExec->DebugPrintF("[macmini.audio] stop: %ld periods, %ld underruns\n",
                            m->periods, m->underruns);
     }
+#ifdef MMA_G5
+    poll_stop(m);
+    hw_outputs_mute();                  /* quiet amplifier while nothing plays */
+#endif
     if (m->hw_installed) {
         IExec->RemIntServer(I2S0_TX_INTNUM, &m->hwint);
         m->hw_installed = 0;
@@ -377,13 +463,21 @@ static ULONG start_play(struct mma *m)
     m->hwint.is_Node.ln_Name = (STRPTR)"macmini.audio DMA";
     m->hwint.is_Data = m;
     m->hwint.is_Code = (APTR)hw_handler;
+#ifndef MMA_G5
     IExec->AddIntServer(I2S0_TX_INTNUM, &m->hwint);
     m->hw_installed = 1;
+#endif
 
     /* the ring starts silent; each completed period is refilled */
     m->playing = 1;
     hw_dma_start(&m->ring);
     hw_outputs_update();
+#ifdef MMA_G5
+    if (poll_start(m)) {
+        stop_play(m);
+        return AHIE_UNKNOWN;
+    }
+#endif
     IExec->DebugPrintF("[macmini.audio] start: %ld Hz, buffer %ld samples (%ld bytes, type %lx)\n",
                        m->rate, ac->ahiac_BuffSamples, ac->ahiac_BuffSize, ac->ahiac_BuffType);
     return AHIE_OK;
@@ -448,7 +542,12 @@ static LONG _GetAttr(struct AHIsubIFace *Self, ULONG attr, LONG arg, LONG def, s
     case AHIDB_Annotation:
         hw_ensure();
         switch (hw_codec()) {
+#ifdef MMA_G5
+        case 1:  return (LONG)"Power Mac G5 built-in audio (I2S, Onyx codec).\nPlayback only, 16 bit stereo.";
+#endif
+#ifndef MMA_G5
         case 1:  return (LONG)"PowerBook G4 built-in audio (I2S, Onyx codec).\nPlayback and recording (line in, microphone), 16 bit stereo.";
+#endif
         case 2:  return (LONG)"PowerBook G4 built-in audio (I2S, TAS3004 codec).\nPlayback only, 16 bit stereo.";
         default: return (LONG)"Mac mini G4 built-in audio (I2S, Toonie DAC).\nPlayback only, 16 bit stereo.";
         }
@@ -639,7 +738,7 @@ static const struct Resident lib_res __attribute__((used)) = {
     VERSION,
     NT_LIBRARY,
     0,
-    "macmini.audio",
+    DRVNAME,
     VSTRING,
     (APTR)createTags
 };

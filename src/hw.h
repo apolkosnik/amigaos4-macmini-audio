@@ -14,7 +14,12 @@
 
 #include <exec/types.h>
 
+#ifndef MACIO_BASE
 #define MACIO_BASE      0x80000000u
+#endif
+#ifdef MMA_G5
+#include "g5.h"
+#endif
 #define I2S0_BASE       (MACIO_BASE + 0x10000)
 #define I2S0_TXDMA      (MACIO_BASE + 0x8000)
 #define I2S0_TX_INTNUM  (16 + 0x01)

@@ -73,9 +73,15 @@ static const uint32 rates[] = { 32000, 44100, 48000 };
 /* audio GPIOs (OF gpio@50 children, AAPL,address; all active-low):
    gpio6 "amp-mute" (internal speaker), gpio5 "headphone-mute",
    extint-gpio15 "headphone-detect" (input level in bit 1) */
+#ifndef GPIO_AMP_MUTE
 #define GPIO_AMP_MUTE           (MACIO_BASE + 0x70)
+#endif
+#ifndef GPIO_HP_MUTE
 #define GPIO_HP_MUTE            (MACIO_BASE + 0x6f)
+#endif
+#ifndef GPIO_HP_DETECT
 #define GPIO_HP_DETECT          (MACIO_BASE + 0x67)
+#endif
 #define GPIO_OUT_ENABLE         0x04
 #define GPIO_OUT_DATA           0x01
 #define GPIO_IN_DATA            0x02
@@ -179,6 +185,10 @@ static inline uint8 rd8(uint32 a)
 
 static inline void wr8(uint32 a, uint8 v)
 {
+#ifdef GPIO_WRITE_OK
+    if (a >= MACIO_BASE + 0x50 && a < MACIO_BASE + 0x100 && !GPIO_WRITE_OK(a))
+        return;                         /* other switches of this Mac: hands off */
+#endif
     __asm__ volatile ("stb %0,0(%1); eieio" : : "r" (v), "b" (a) : "memory");
 }
 
@@ -202,6 +212,9 @@ void hw_outputs_update(void)
         return;
     last_hp = hp;
     gpio_mute(GPIO_AMP_MUTE, hp);
+#ifdef GPIO_LINE_MUTE
+    gpio_mute(GPIO_LINE_MUTE, 0);
+#endif
     gpio_mute(GPIO_HP_MUTE, 0);
     IExec->DebugPrintF("[macmini.audio] %s: amp %02lx hp %02lx detect %02lx\n",
                        hp ? "headphones" : "speaker", (uint32)rd8(GPIO_AMP_MUTE),
@@ -241,7 +254,9 @@ void hw_outputs_mute(void)
 #define KW_IRQ_MASK     0x0f
 
 #define ONYX_I2C        0x8c
+#ifndef GPIO_HW_RESET
 #define GPIO_HW_RESET   (MACIO_BASE + 0x75)
+#endif
 
 static int onyx_present;
 
@@ -573,6 +588,9 @@ static int adc_write(void)
 
 int hw_has_record(void)
 {
+#ifdef MMA_G5
+    return 0;                           /* not tried yet */
+#endif
     return onyx_present;
 }
 
@@ -718,13 +736,26 @@ void hw_init(void)
     hw_dump("before init");
     IExec->DebugPrintF("[macmini.audio] GPIO amp %02lx hp %02lx detect %02lx\n",
                        (uint32)rd8(GPIO_AMP_MUTE), (uint32)rd8(GPIO_HP_MUTE), (uint32)rd8(GPIO_HP_DETECT));
+#ifdef MMA_G5
+    /* the codec comes out of the firmware in reset; it needs its clock first */
+    wr8(GPIO_CLOCK_MUX, GPIO_OUT_ENABLE);
+    udelay(2000);
+    if (!(rd8(GPIO_HW_RESET) & GPIO_OUT_DATA)) {
+        wr8(GPIO_HW_RESET, GPIO_OUT_ENABLE | GPIO_OUT_DATA);
+        udelay(2000);
+    }
+#endif
     IExec->Disable();
+#ifndef MMA_G5                          /* K2 has these clocks on, and other things in this register */
     fcr_set(KEYLARGO_FCR3, KL3_CLK_45_ENABLE | KL3_CLK_49_ENABLE | KL3_I2S0_CLK18_ENABLE);
+#endif
     fcr_set(KEYLARGO_FCR1, KL1_I2S0_ENABLE | KL1_I2S0_CELL_ENABLE);
     IExec->Enable();
     onyx_init();
+#ifndef MMA_G5
     if (!onyx_present)
         tas_init();
+#endif
     hw_dump("after init");
 }
 

@@ -167,3 +167,19 @@ version (GPL-2.0-or-later). The full text of version 2 is in
 driver, which is GPL-2.0.
 
 Copyright (C) 2026 Adam Polkosnik
+
+## Power Mac G5 (PowerMac11,2)
+
+`make g5` builds `g5.audio` and the mode file `G5` from the same sources
+(copy them to `DEVS:AHI/` and `DEVS:AudioModes/`). Playback only.
+
+- The codec is the PowerBook's Onyx. The mute, reset and clock switches (GPIOs)
+  are in other places, and they differ between G5 models. On this one, the
+  clock switch of another model stops the processor's time base. So
+  `src/g5.h` holds the list for this model only, and the driver refuses to
+  write any other GPIO. **Don't use it on another G5.**
+- No interrupt arrives from the sound unit there, so a timer looks at the
+  buffers every 5 ms.
+
+Tested on one machine on 2026-12-30: the internal speaker plays cleanly.
+Headphones and line out are switched but not tested.
