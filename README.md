@@ -181,5 +181,6 @@ Copyright (C) 2026 Adam Polkosnik
 - No interrupt arrives from the sound unit there, so a timer looks at the
   buffers every 5 ms.
 
-Tested on one machine on 2026-12-30: the internal speaker plays cleanly.
-Headphones and line out are switched but not tested.
+Tested on one machine on 2026-12-30: the internal speaker and the headphones
+play cleanly, and the sound moves between them by itself when the plug goes in
+or out (within about a third of a second). Line out is switched but not tested.
